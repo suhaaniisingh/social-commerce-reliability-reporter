@@ -1,6 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { ScanError, scan } from './api'
-import type { Confidence, Extraction, Reason, ScanRequest, ScanResponse, SignalResult, StoreUrlSource, TrustReport, VideoInfo } from './types'
+import { CheckError, createCheck, getCheck } from './api'
+import type {
+  CheckRequest,
+  CheckResponse,
+  Confidence,
+  Extraction,
+  Reason,
+  SignalResult,
+  StoreUrlSource,
+  TrustScore,
+  VideoInfo,
+} from './types'
 
 // How each store source is shown. Text always accompanies colour (accessibility).
 const SOURCE_BADGES: Record<StoreUrlSource, { label: string; style: string }> = {
@@ -21,39 +31,96 @@ const PLATFORM_LABELS = { tiktok: 'TikTok', instagram: 'Instagram', unknown: 'Un
 const INPUT_STYLE =
   'w-full rounded-lg border border-slate-300 px-3 py-2 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 focus:outline-none'
 
+const POLL_MS = 1000 // how often to ask for news while a check runs
+const GIVE_UP_MS = 60_000 // stop polling after this; the check itself keeps running on the server
+const TOTAL_CHECKS = 5 // the backend's five trust signals (app/scoring.py EXPECTED_SIGNALS)
+
+// The check's ID lives in the address (?check=…), so refreshing or sharing the page shows the same result.
+function checkIdFromAddress(): string | null {
+  return new URLSearchParams(window.location.search).get('check')
+}
+
+function putCheckIdInAddress(id: string) {
+  const url = new URL(window.location.href)
+  url.searchParams.set('check', id)
+  window.history.pushState(null, '', url)
+}
+
+const isFinished = (check: CheckResponse | null) => check?.status === 'done' || check?.status === 'failed'
+
 export default function App() {
   const [caption, setCaption] = useState('')
   const [storeUrl, setStoreUrl] = useState('')
   const [videoUrl, setVideoUrl] = useState('')
-  const [result, setResult] = useState<ScanResponse | null>(null)
+  const [checkId, setCheckId] = useState<string | null>(checkIdFromAddress)
+  const [check, setCheck] = useState<CheckResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
 
   const canSubmit = caption.trim() !== '' || storeUrl.trim() !== ''
+  const inProgress = submitting || (checkId !== null && !isFinished(check) && error === null)
 
-  // As soon as the page opens, ask the server to load its slow parts (the Claude SDK)
-  // while the visitor is still pasting. Fire-and-forget: the page never waits for it.
+  // Back/forward buttons move between checks in the address bar.
   useEffect(() => {
-    fetch('/api/warmup').catch(() => {})
+    const onPop = () => {
+      setCheck(null)
+      setError(null)
+      setCheckId(checkIdFromAddress())
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
   }, [])
+
+  // Poll the check until it's finished. Each request waits for the previous answer
+  // (no pile-up on a slow connection), and leaving the check cancels everything.
+  useEffect(() => {
+    if (checkId === null) return
+    const abort = new AbortController()
+    const startedAt = Date.now()
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    async function poll() {
+      try {
+        const latest = await getCheck(checkId!, abort.signal)
+        setCheck(latest)
+        if (isFinished(latest)) return
+        if (Date.now() - startedAt > GIVE_UP_MS) {
+          setError('This is taking longer than usual. The check is still running: refresh the page in a minute to see it.')
+          return
+        }
+        timer = setTimeout(poll, POLL_MS)
+      } catch (err) {
+        if (abort.signal.aborted) return
+        setError(err instanceof CheckError ? err.message : 'Unexpected error. Please try again.')
+      }
+    }
+
+    poll()
+    return () => {
+      abort.abort()
+      clearTimeout(timer)
+    }
+  }, [checkId])
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault() // stop the browser's default full-page form submit
     // Only send fields the user filled in.
-    const request: ScanRequest = {}
+    const request: CheckRequest = {}
     if (caption.trim()) request.caption = caption.trim()
     if (storeUrl.trim()) request.store_url = storeUrl.trim()
     if (videoUrl.trim()) request.video_url = videoUrl.trim()
 
-    setLoading(true)
+    setSubmitting(true)
     setError(null)
-    setResult(null)
+    setCheck(null)
     try {
-      setResult(await scan(request))
+      const created = await createCheck(request) // answers at once; the check runs in the background
+      putCheckIdInAddress(created.id)
+      setCheckId(created.id)
     } catch (err) {
-      setError(err instanceof ScanError ? err.message : 'Unexpected error. Please try again.')
+      setError(err instanceof CheckError ? err.message : 'Unexpected error. Please try again.')
     } finally {
-      setLoading(false)
+      setSubmitting(false)
     }
   }
 
@@ -114,13 +181,14 @@ export default function App() {
 
         <button
           type="submit"
-          disabled={loading || !canSubmit}
+          disabled={inProgress || !canSubmit}
           className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {loading ? 'Scanning…' : 'Scan'}
+          {inProgress ? 'Checking…' : 'Check'}
         </button>
         <p className="text-xs text-slate-500">
-          To check a store, its link is looked up with Google Safe Browsing and its public pages are visited.
+          To check a store, its link is looked up with Google Safe Browsing and its public pages are visited. A
+          caption is read once to find the store, then deleted; the result is kept so the link above keeps working.
         </p>
       </form>
 
@@ -130,8 +198,39 @@ export default function App() {
         </p>
       )}
 
-      {result && <ResultView extraction={result.extraction} video={result.video} trust={result.trust} />}
+      {check && <CheckView check={check} />}
     </main>
+  )
+}
+
+// What's happening right now, in plain words.
+function progressText(check: CheckResponse): string | null {
+  if (check.status === 'queued') return 'Waiting for a free checker…'
+  if (check.status !== 'running') return null
+  if (check.extraction === null) return 'Reading the caption to find the store…'
+  return `Checking the store: ${check.signals.length} of ${TOTAL_CHECKS} checks done…`
+}
+
+function CheckView({ check }: { check: CheckResponse }) {
+  const progress = progressText(check)
+  return (
+    <section className="mt-8 flex flex-col gap-3" aria-live="polite" aria-busy={progress !== null}>
+      <h2 className="text-lg font-semibold text-slate-900">Result</h2>
+      {progress && (
+        <p className="flex items-center gap-2 rounded-lg bg-blue-50 px-3 py-2 text-sm text-blue-900">
+          <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-blue-300 border-t-blue-700" />
+          {progress}
+        </p>
+      )}
+      {check.status === 'failed' && (
+        <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-red-800">
+          {check.error ?? 'This check failed. Please try again.'}
+        </p>
+      )}
+      {check.extraction && (
+        <ResultView extraction={check.extraction} video={check.video} trust={check.trust} signals={check.signals} />
+      )}
+    </section>
   )
 }
 
@@ -139,16 +238,16 @@ function ResultView({
   extraction,
   video,
   trust,
+  signals,
 }: {
   extraction: Extraction
   video: VideoInfo | null
-  trust: TrustReport | null
+  trust: TrustScore | null
+  signals: SignalResult[]
 }) {
   const badge = SOURCE_BADGES[extraction.store_url_source]
   return (
-    <section className="mt-8 flex flex-col gap-3" aria-live="polite">
-      <h2 className="text-lg font-semibold text-slate-900">Result</h2>
-
+    <>
       <div className="rounded-lg border border-slate-200 p-3">
         <div className="flex items-center justify-between gap-3">
           <span className="font-medium text-slate-900">Store</span>
@@ -159,7 +258,8 @@ function ResultView({
         <p className="mt-1 text-sm text-slate-500">{CONFIDENCE_LABELS[extraction.confidence]}</p>
       </div>
 
-      {trust && <TrustView trust={trust} />}
+      {trust && <TrustView trust={trust} signals={signals} />}
+      {!trust && signals.length > 0 && <SignalList signals={signals} />}
 
       {extraction.mentions_link_in_bio && extraction.store_url_source !== 'user_provided' && (
         <p className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
@@ -183,7 +283,7 @@ function ResultView({
       </dl>
 
       {extraction.notes && <p className="text-sm text-slate-600">{extraction.notes}</p>}
-    </section>
+    </>
   )
 }
 
@@ -203,7 +303,7 @@ const LABEL_STYLES: Record<string, string> = {
   'Lower trust': 'bg-red-100 text-red-800',
 }
 
-function TrustView({ trust }: { trust: TrustReport }) {
+function TrustView({ trust, signals }: { trust: TrustScore; signals: SignalResult[] }) {
   return (
     <div className="rounded-lg border border-slate-200 p-3">
       <div className="flex items-center justify-between gap-3">
@@ -234,7 +334,7 @@ function TrustView({ trust }: { trust: TrustReport }) {
       <details className="mt-3 text-sm">
         <summary className="cursor-pointer text-slate-700">Details of each check</summary>
         <ul className="mt-2 flex flex-col gap-2">
-          {trust.signals.map((signal) => (
+          {signals.map((signal) => (
             <SignalDetail key={signal.name} signal={signal} />
           ))}
         </ul>
@@ -274,6 +374,17 @@ function SourceLine({ source }: { source: string }) {
         {match[1]}
       </a>
     </p>
+  )
+}
+
+// While the score isn't ready yet: the checks that have finished so far.
+function SignalList({ signals }: { signals: SignalResult[] }) {
+  return (
+    <ul className="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 text-sm">
+      {signals.map((signal) => (
+        <SignalDetail key={signal.name} signal={signal} />
+      ))}
+    </ul>
   )
 }
 

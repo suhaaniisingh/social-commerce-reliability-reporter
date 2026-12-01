@@ -6,7 +6,7 @@ export type Platform = 'tiktok' | 'instagram' | 'unknown'
 export type StoreUrlSource = 'in_caption' | 'user_provided' | 'guessed_from_brand' | 'none'
 export type Confidence = 'high' | 'medium' | 'low'
 
-export interface ScanRequest {
+export interface CheckRequest {
   caption?: string
   store_url?: string
   video_url?: string
@@ -48,17 +48,31 @@ export interface Reason {
   cap: number | null // set when this reason caps the score instead of adding points
 }
 
-export interface TrustReport {
+export interface TrustScore {
   score: number // 0-100
   label: string // "Higher trust" | "Mixed signals" | "Lower trust"
   confidence: Confidence
   reasons: Reason[]
   notes: string[]
-  signals: SignalResult[]
 }
 
-export interface ScanResponse {
+export type CheckStatus = 'queued' | 'running' | 'done' | 'failed'
+
+// POST /api/checks answers with this right away; the check then runs in the background.
+export interface CheckCreated {
+  id: string
+  status: CheckStatus
+}
+
+// GET /api/checks/{id}: poll until status is 'done' or 'failed'.
+export interface CheckResponse {
+  id: string
+  status: CheckStatus
+  created_at: string
+  finished_at: string | null
   video: VideoInfo | null
-  extraction: Extraction
-  trust: TrustReport | null // null when no store was identified
+  extraction: Extraction | null // null until the store has been worked out
+  signals: SignalResult[] // the trust checks finished so far
+  trust: TrustScore | null // set once done, if a store was found
+  error: string | null // why it failed, safe to show
 }

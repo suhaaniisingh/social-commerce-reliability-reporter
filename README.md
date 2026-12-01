@@ -7,29 +7,30 @@ Tells a shopper whether the store behind a TikTok/Instagram product promo looks 
 ## How it fits together
 
 ```
-Browser ──▶ web page (React + TS) ──POST /api/scan──▶ FastAPI
-                                                        │
-                    video link ──▶ parse_video_url()    │  (no network: platform, video ID, handle)
-                    caption    ──▶ ClaudeExtractor      │  (Claude Sonnet 5.5, structured output)
-                               ──▶ apply_rules()        │  (code checks on the model's answer, DNS check for guesses)
-                    store link ──▶ normalize_store_url()│  (the user's link always wins)
-                                                        ▼
-                    store ─────▶ run_signals()          │  (5 checks at once, each with a time limit)
-                                   domain age (RDAP) · Google Safe Browsing · store pages
-                                   (SSRF-safe fetcher, robots.txt) · Shopify · popularity (Tranco)
-                               ──▶ score_signals()        │  (start at 50, points with reasons, cap, confidence)
-                                                        ▼
-                                  { video, extraction, trust } JSON
+Browser ──POST /api/checks──▶ api ──▶ rate limits ──▶ insert job into Postgres ──▶ 202 + check ID   (≈20 ms)
+   │                                                        │
+   └──GET /api/checks/{id} every 1 s──▶ api ◀──reads────────┤  status, extraction, signals so far, score
+                                                            │
+                         worker ──claims job (SKIP LOCKED, lease)──┘
+                           caption ──▶ Claude Sonnet 5.5 ──▶ apply_rules()     (the store; the caption is then erased)
+                           store   ──▶ 5 trust signals at once, each saved as it lands:
+                                        domain age (RDAP) · Google Safe Browsing · store pages
+                                        (SSRF-safe fetcher, robots.txt) · Shopify · popularity (Tranco)
+                                   ──▶ score_signals()                         (start at 50, reasons, cap, confidence)
+                                   ──▶ score snapshot saved, job done
 ```
 
-Every scan first passes a rate limiter (per-visitor token bucket, daily caps, a site-wide daily budget for caption scans).
+Postgres holds `stores`, `checks` (also the job queue), `signal_results` and `score_snapshots`; see `backend/app/db/models.py`. The queue is written by hand on Postgres (`backend/app/jobs/queue.py`): `FOR UPDATE SKIP LOCKED` claims, leases for crashed workers, retries with backoff, idempotent writes.
 
 Why the caption has to be pasted: TikTok's and Instagram's official oEmbed endpoints no longer return captions or creators, and Meta's terms forbid extracting them from the embed HTML (checked 2026-11-23; see `docs/DECISIONS.md`).
 
 | Path | What's there |
 |---|---|
-| `backend/app/routes/scan.py` | `POST /api/scan` and its error mapping (422 / 502 / 503) |
-| `backend/app/scan.py` | Orchestration: which steps run for which input |
+| `backend/app/routes/checks.py` | `POST /api/checks` (202 + ID) and `GET /api/checks/{id}` |
+| `backend/app/checks/pipeline.py` | The steps of one check: find the store, run the signals, score |
+| `backend/app/jobs/` | The job queue (`queue.py`) and what a worker does with a job (`processor.py`) |
+| `backend/app/worker.py` | The worker process (`python -m app.worker`) |
+| `backend/app/db/`, `backend/migrations/` | Tables (SQLAlchemy) and their Alembic migrations |
 | `backend/app/extraction/` | `base.py` (Extractor interface), `claude.py` + `prompt.py` (the LLM call), `postprocess.py` (rules), `video_url.py`, `store_url.py`, `domain_check.py`, `fake.py` (test doubles) |
 | `backend/app/signals/` | The trust checks: `base.py` (interface), `runner.py` (concurrency, timeouts), `fetcher.py` (SSRF-safe page fetching), `domain_age.py`, `safe_browsing.py`, `store_pages.py`, `popularity.py` |
 | `backend/app/scoring.py` | Turns check results into a score with reasons |
@@ -64,30 +65,21 @@ cd ../web && npm install   # installs web dependencies into web/node_modules
 
 Without keys, everything still runs: caption scans return a clear 503 message, and the Safe Browsing check reports "not configured".
 
-## Run in development (two terminals)
+## Run in development (auto-reload on save)
 
 ```bash
-# Terminal 1: API on http://localhost:8000 (auto-reloads on save)
+docker compose up -d postgres            # the database, reachable from your Mac on 127.0.0.1:5433
 cd backend
-uv run fastapi dev app/main.py
-
-# Terminal 2: web page on http://localhost:5173 (instant reload on save)
-cd web
-npm run dev
+uv run alembic upgrade head              # create/update the tables (needs DATABASE_URL, see below)
+uv run fastapi dev app/main.py           # terminal 1: the API on http://localhost:8000
+uv run python -m app.worker              # terminal 2: the worker that runs the checks
+cd web && npm run dev                    # terminal 3: the page on http://localhost:5173
 ```
 
-Open **http://localhost:5173**. The Vite dev server forwards every `/api/...` request to the API on port 8000 (configured in `web/vite.config.ts`), so the browser sees a single origin and no CORS setup is needed.
+For this, add one line to `backend/.env` (git-ignored), using the password from the root `.env`:
+`DATABASE_URL=postgresql+asyncpg://reporter:<POSTGRES_PASSWORD>@127.0.0.1:5433/reporter`
 
-Interactive API docs: **http://localhost:8000/docs**
-
-## Run like production (one process)
-
-```bash
-cd web && npm run build                       # compiles the page into web/dist/
-cd ../backend && uv run fastapi run app/main.py
-```
-
-Open **http://localhost:8000**. FastAPI serves both the API (`/api/...`) and the compiled page (`/`).
+Open **http://localhost:5173**. The Vite dev server forwards every `/api/...` request to the API on port 8000 (configured in `web/vite.config.ts`), so the browser sees a single origin and no CORS setup is needed. Interactive API docs: **http://localhost:8000/docs**
 
 ## Run with Docker (the app + Postgres, as on the server)
 
@@ -95,7 +87,7 @@ Open **http://localhost:8000**. FastAPI serves both the API (`/api/...`) and the
 docker compose up --build    # then open http://localhost:8000; Ctrl+C to stop
 ```
 
-Needs Docker Desktop, `backend/.env` (API keys) and a root `.env` with `POSTGRES_PASSWORD=...` (both git-ignored).
+Starts Postgres, runs the migrations, then the API and the worker. Needs Docker Desktop, `backend/.env` (API keys) and a root `.env` with `POSTGRES_PASSWORD=...` (both git-ignored).
 
 ## Deploy
 
@@ -104,7 +96,8 @@ Automatic: every push to `main` that passes CI is built into an image, published
 ## Tests, checks and eval
 
 ```bash
-cd backend && uv run pytest -v   # all offline: fake extractor, fake DNS, fake websites, recorded API responses
+cd backend && uv run pytest -v   # offline: fake extractor, DNS and websites; database tests use the
+                                 # compose Postgres (start it first, or they're skipped with a message)
 cd web && npm run lint           # lint the web code
 cd web && npm run build          # also type-checks all TypeScript
 
@@ -113,34 +106,17 @@ uv run python -m scripts.eval_extraction --dry-run --split all   # check the eva
 uv run python -m scripts.eval_extraction --split test            # live: the reported accuracy (needs the key)
 ```
 
-## Example request
+## Example requests
 
 ```bash
-curl -X POST http://localhost:8000/api/scan \
+curl -i -X POST http://localhost:8000/api/checks \
   -H "Content-Type: application/json" \
-  -d '{"caption": "Obsessed w this serum 😍 code GLOW20 at glowlabskin.co",
-       "video_url": "https://www.tiktok.com/@anna/video/7301234567890123456"}'
+  -d '{"store_url": "kotn.com"}'
+# HTTP/1.1 202 Accepted
+# location: /api/checks/01a2336d-d888-7c08-8e0c-205de903267b
+# {"id": "01a2336d-d888-7c08-8e0c-205de903267b", "status": "queued"}
+
+curl http://localhost:8000/api/checks/01a2336d-d888-7c08-8e0c-205de903267b
 ```
 
-Example response (illustrative; the model's exact wording varies):
-
-```json
-{
-  "video": { "platform": "tiktok", "video_id": "7301234567890123456", "creator_handle": "anna" },
-  "extraction": {
-    "product": "serum",
-    "brand": null,
-    "store_url": "https://glowlabskin.co",
-    "store_url_source": "in_caption",
-    "mentions_link_in_bio": false,
-    "discount_code": "GLOW20",
-    "confidence": "high",
-    "notes": ""
-  }
-}
-```
-
-- **Request:** at least one of `caption` or `store_url` is required; `video_url` is optional.
-- **`store_url_source`:** `in_caption`, `user_provided`, `guessed_from_brand` (a guess from the brand name, checked to exist in DNS, never above `medium` confidence), or `none`.
-- **`confidence`:** how sure we are that `store_url` is the store actually being promoted.
-- **Errors:** 422 invalid input · 502 the LLM provider failed or returned something unusable · 503 no API key configured.
+Poll the second until `status` is `done` (or `failed`, with an `error` that says why). While it runs, `signals` fills in one by one; once done, `trust` holds the score, label, confidence and the reasons behind every point. The interactive API docs are at `/docs`.
