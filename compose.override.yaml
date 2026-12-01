@@ -1,0 +1,9 @@
+# Local development only. Compose loads this file automatically next to compose.yaml,
+# but the server's deploy names its files explicitly (-f compose.yaml -f compose.prod.yaml),
+# so this never reaches production.
+services:
+  postgres:
+    ports:
+      # Lets tests and tools on your Mac reach the database. Bound to 127.0.0.1, so nothing
+      # else on your network can; 5433 avoids clashing with any Postgres already on 5432.
+      - "127.0.0.1:5433:5432"

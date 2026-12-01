@@ -22,7 +22,7 @@ jobs:
     defaults:
       run:
         working-directory: backend
-    # A real Postgres for the database tests that arrive in Phase 4. It's a throwaway
+    # A real Postgres for the database tests. It's a throwaway
     # container that only exists while this job runs, so a fixed password is fine here.
     services:
       postgres:
@@ -39,7 +39,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://reporter:ci-only-password@localhost:5432/reporter
+      # The database tests create and migrate their own `reporter_test` database here.
+      TEST_DATABASE_URL: postgresql+asyncpg://reporter:ci-only-password@localhost:5432/reporter_test
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.0 # this action publishes exact versions only (no "v10" tag)
