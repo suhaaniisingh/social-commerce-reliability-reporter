@@ -482,3 +482,42 @@ Suhaani approved all of these at once, before the build started.
 - **Also removed:** `.gcloudignore` (only `gcloud run deploy --source` used it).
 - **Left:** the default compute service account still has Google's default project-wide Editor role. Nothing uses it now; noted in the backlog.
 - **Effect:** no more cold starts. The page answered in 0.14 s, compared with ~5 s after Cloud Run had been idle.
+
+## 2026-12-01: Phase 4 decisions: checks as background jobs, and the data model
+
+Approved by Suhaani as recommended.
+
+- **D1. Tables:**
+  - `stores` (one row per store domain);
+  - `checks` (one per request; **also the job queue**);
+  - `signal_results` (one per signal per check; unique on `(check_id, name)`);
+  - `score_snapshots` (one per finished check; indexed by `(store_id, created_at)` for history).
+  - **Check IDs are UUIDv7:** unguessable, so nobody can enumerate other people's checks the way they could with 1, 2, 3…, yet time-ordered, which keeps the index efficient. Postgres 18 generates them natively (`uuidv7()`).
+  - **The raw caption is kept only until the job has read it, then erased;** only the extraction (brand, product, store) stays. *Why:* data minimisation. Data we don't keep can't leak.
+  - *Pattern:* entities (stores) vs events (checks, snapshots); history = a store's snapshots over time.
+- **D2. Driver: asyncpg** (the most common with SQLAlchemy's async mode). *Alternative:* psycopg 3 (newer, sync + async; less common in async FastAPI apps).
+- **D3. The queue (our own):**
+  - **Claiming:** a worker claims the oldest ready job (or a `running` one whose lease has expired) with `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED LIMIT 1)`, setting a **60-second lease**.
+  - **Failures:** a crashed worker's job is picked up again when its lease expires. After **3 attempts** the job fails with a reason; failed attempts wait a little longer each time (backoff).
+  - **Running twice is safe:** results are upserts and the snapshot is written once (idempotent).
+  - **Finding work:** idle workers poll every ~0.5 s. *Alternative:* `LISTEN/NOTIFY`, added only if measurements show the wait matters.
+  - **Throughput:** 2 jobs at a time per worker (configurable).
+- **D4. Caption → store extraction runs inside the job,** so `POST` always returns instantly. Rate limits and the caption budget still apply at `POST`.
+- **D5. API:** `POST /api/checks` → `202 Accepted` + `Location` + `{id, status}`; `GET /api/checks/{id}` → status, extraction, signals so far, and the score when done (`404` if unknown). `POST /api/scan` is removed.
+- **D6. Page:** polls every 1 s, shows signals as they land, and stops when done, failed, or after 60 s. The check ID goes in the address (`?check=…`), so refreshing or sharing shows the same result.
+- **D7. Migrations and tests:**
+  - **Migrations:** Alembic runs before the app starts on every deploy.
+  - **Local database access:** a local-only `compose.override.yaml` publishes Postgres on `127.0.0.1:5433`. The deploy names its files explicitly, so the override never reaches the server.
+  - **Database tests:** they run against real Postgres (always in CI; locally they're skipped with a message if the database isn't up).
+- **D8. Worker:** a separate container from the same image (`python -m app.worker`), 200 MB memory limit, restarts on crash.
+- **D9. Backups:**
+  - **What:** a nightly `pg_dump` to a Google Cloud Storage bucket, kept 14 days.
+  - **Permission:** written by a new service account that can only **add** files to that one bucket. Attaching it needs the VM stopped for about a minute.
+  - **Restore:** a restore procedure, which we test.
+- **D10. Build order:**
+  1. schema;
+  2. queue + worker;
+  3. API;
+  4. migrations in deploy;
+  5. page;
+  6. backups.
