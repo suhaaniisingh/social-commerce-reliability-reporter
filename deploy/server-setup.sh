@@ -74,6 +74,35 @@ chown deploy:deploy /home/deploy/.ssh/authorized_keys
 chmod 600 /home/deploy/.ssh/authorized_keys
 install -d -m 750 -o deploy -g deploy /opt/reporter
 
+step "Nightly database backup (systemd timer)"
+# Runs /opt/reporter/deploy/backup.sh (copied there by every deploy) at about 03:30 UTC.
+# Persistent=true: if the server was off at that time, the backup runs when it's back.
+cat > /etc/systemd/system/reporter-backup.service <<'UNIT'
+[Unit]
+Description=Back up the Reliability Reporter database to Cloud Storage
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=deploy
+ExecStart=/opt/reporter/deploy/backup.sh
+UNIT
+cat > /etc/systemd/system/reporter-backup.timer <<'UNIT'
+[Unit]
+Description=Nightly Reliability Reporter database backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now reporter-backup.timer
+
 step "Done"
 docker --version
 docker compose version

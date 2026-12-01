@@ -121,10 +121,10 @@ jobs:
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
-      - name: Copy the compose files and Caddy config
+      - name: Copy the compose files, Caddy config and backup script
         run: |
           scp -o StrictHostKeyChecking=yes compose.yaml compose.prod.yaml "$SERVER:/opt/reporter/"
-          scp -o StrictHostKeyChecking=yes deploy/Caddyfile "$SERVER:/opt/reporter/deploy/"
+          scp -o StrictHostKeyChecking=yes deploy/Caddyfile deploy/backup.sh "$SERVER:/opt/reporter/deploy/"
       - name: Pull the new image and restart
         run: |
           ssh -o StrictHostKeyChecking=yes "$SERVER" "

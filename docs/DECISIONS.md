@@ -521,3 +521,21 @@ Approved by Suhaani as recommended.
   4. migrations in deploy;
   5. page;
   6. backups.
+
+## 2026-12-01: Details decided while building the jobs, data model and backups
+
+- **The migrations folder is `backend/migrations/`, not Alembic's default `alembic/`.** A folder named like the `alembic` library shadows it for tools (ruff misfiled the imports), so it was renamed.
+- **SQLAlchemy 2.1 + asyncpg 0.32 + Alembic 1.20.** The ORM defines the tables. Queries are written with SQLAlchemy Core, so the SQL stays visible; for example the queue's `with_for_update(skip_locked=True)`.
+- **Lease 120 s, job timeout 100 s.** A job is stopped before its lease can expire, so a *live* worker never has its job taken by another. Only a *crashed* worker's job is retaken. (The first proposal said 60 s; an LLM call with the SDK's retries can take longer than that.)
+- **A retried job reuses the saved extraction,** so the LLM isn't paid twice for the same caption.
+- **The caption is erased when the store is saved, and also when a job fails.**
+- **Signal results are saved as each signal finishes** (the runner takes an `on_result` callback). If saving fails, the other signals are cancelled and the job retries rather than finishing with unsaved results.
+- **The scorer has a version (`SCORER_VERSION`),** recorded on every score snapshot.
+- **`/api/warmup` was replaced by `/api/health`.** The API no longer runs checks, so pre-loading the Claude SDK there only wasted memory; the worker warms itself up at start. `/api/health` checks the database and backs the `api` container's Docker health check and the deploy smoke test.
+- **Only the worker container receives the API keys.** It's the only one that calls Claude or Safe Browsing (least privilege).
+- **Migrations run as a one-off `migrate` service** that the `api` and `worker` wait for (`service_completed_successfully`), so neither ever starts on an out-of-date schema, locally or on deploy.
+- **Database tests use their own `reporter_test` database,** emptied before each test, so running tests never wipes local data. Locally, they're skipped with a message if Postgres isn't up; in CI they must run.
+- **Backups:** `pg_dump -Fc`, verified with `pg_restore --list` before upload. They run nightly from a systemd timer (`Persistent=true` catches up after downtime).
+  - **The upload uses Cloud Storage's JSON API with `ifGenerationMatch=0`** (create only). `gcloud storage cp` first *reads* the destination, which the write-only account can't do. Granting read access was the alternative, rejected to keep the account write-only.
+  - **Verified from the server:** read, list and delete are refused (403); overwrite is refused (412).
+  - **Downtime:** attaching the service account stopped the VM for about 2 min 50 s. Every container came back by itself (`restart: unless-stopped`).

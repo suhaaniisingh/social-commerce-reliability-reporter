@@ -12,7 +12,7 @@ How the server is set up, and how to rebuild it from nothing. Decisions and thei
 | Disk | 30 GB **standard** persistent disk (`pd-standard`, the only type the free tier covers; the console's default "balanced" disk is billed) |
 | Public IP | static address `reporter-ip` = **34.68.212.170** (about $3.65/month: the one paid item) |
 | Firewall | `default-allow-ssh` (22), `allow-web` (80, 443, for VMs tagged `web`), `default-allow-icmp` (ping), `default-allow-internal`. The default RDP rule (3389) was deleted. |
-| Cloud permissions | **none**: the VM runs with no service account, so a break-in can't use it to reach other Google Cloud services |
+| Cloud permissions | **only adding backup files**: the VM runs as `reporter-backup`, which can create files in the backup bucket and do nothing else (see Database backups) |
 | SSH keys | per-VM only (`block-project-ssh-keys=TRUE`): keys added to the project don't open this VM |
 
 ## Rebuilding it from nothing
@@ -25,6 +25,16 @@ How the server is set up, and how to rebuild it from nothing. Decisions and thei
      --allow tcp:80,tcp:443 --source-ranges 0.0.0.0/0 --target-tags web
    gcloud compute firewall-rules delete default-allow-rdp   # Windows remote desktop: never needed
 
+   # The backup bucket, and an account that may only add files to it
+   gcloud storage buckets create gs://social-commerce-reliability-backups --location us-central1 \
+     --uniform-bucket-level-access --public-access-prevention
+   echo '{"rule":[{"action":{"type":"Delete"},"condition":{"age":14}}]}' > lifecycle.json
+   gcloud storage buckets update gs://social-commerce-reliability-backups --lifecycle-file lifecycle.json
+   gcloud iam service-accounts create reporter-backup
+   gcloud storage buckets add-iam-policy-binding gs://social-commerce-reliability-backups \
+     --member serviceAccount:reporter-backup@social-commerce-reliability.iam.gserviceaccount.com \
+     --role roles/storage.objectCreator
+
    gcloud compute instances create reporter-vm \
      --zone us-central1-a \
      --machine-type e2-micro \
@@ -32,12 +42,13 @@ How the server is set up, and how to rebuild it from nothing. Decisions and thei
      --boot-disk-size 30GB --boot-disk-type pd-standard \
      --address reporter-ip \
      --tags web \
-     --no-service-account --no-scopes \
+     --service-account reporter-backup@social-commerce-reliability.iam.gserviceaccount.com \
+     --scopes https://www.googleapis.com/auth/devstorage.read_write \
      --metadata block-project-ssh-keys=TRUE \
      --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring
    ```
 
-2. **Run the setup script** (SSH hardening, automatic security updates, 2 GB swap, Docker, the `deploy` user, `/opt/reporter`):
+2. **Run the setup script** (SSH hardening, automatic security updates, 2 GB swap, Docker, the `deploy` user, `/opt/reporter`, the nightly backup timer):
 
    ```bash
    gcloud compute scp deploy/server-setup.sh reporter-vm:~ --zone us-central1-a
@@ -127,3 +138,42 @@ docker compose -f compose.yaml -f compose.prod.yaml logs -f api worker   # the a
 docker compose -f compose.yaml -f compose.prod.yaml exec postgres psql -U reporter -d reporter   # a database shell
 docker stats --no-stream                                        # memory per container
 ```
+
+## Database backups
+
+- **What:** every night at about 03:30 UTC, the systemd timer `reporter-backup.timer` runs `deploy/backup.sh`.
+  1. It dumps the database with `pg_dump -Fc` (Postgres's compressed format).
+  2. It checks the dump is readable.
+  3. It uploads it to **`gs://social-commerce-reliability-backups/reporter-<time>.dump`**.
+- **Retention:** the bucket deletes backups after **14 days** (lifecycle rule).
+- **Missed runs:** if the server was off at backup time, the backup runs when it's back (`Persistent=true`).
+- **The server can only add backups.** Its service account `reporter-backup` has *Storage Object Creator* on that one bucket and nothing else. The upload uses "create only" (`ifGenerationMatch=0`). Tested: from the server, reading, listing, deleting or overwriting a backup is refused (403 / 412). So someone who took over the server still couldn't destroy them.
+- **Check it ran:** on the server, `systemctl list-timers reporter-backup.timer` and `sudo journalctl -u reporter-backup.service -n 20`. From your Mac: `gcloud storage ls -l gs://social-commerce-reliability-backups/`.
+- **Back up now:** `sudo systemctl start reporter-backup.service`.
+
+### Restoring
+
+You need your own Google account for this, because the server can't read backups.
+
+1. **Download the backup to your Mac:**
+   ```bash
+   gcloud storage ls gs://social-commerce-reliability-backups/
+   gcloud storage cp gs://social-commerce-reliability-backups/reporter-<time>.dump .
+   ```
+2. **Copy it to the server:**
+   ```bash
+   gcloud compute scp reporter-<time>.dump reporter-vm:~ --zone us-central1-a
+   ```
+3. **Restore it into a scratch database first, and check the counts:**
+   ```bash
+   cd /opt/reporter && C="sudo docker compose -f compose.yaml -f compose.prod.yaml"
+   $C exec -T postgres psql -U reporter -d postgres -c "CREATE DATABASE restore_test"
+   $C exec -T postgres pg_restore -U reporter -d restore_test --no-owner < ~/reporter-<time>.dump
+   $C exec -T postgres psql -U reporter -d restore_test -c "SELECT count(*) FROM checks"
+   ```
+4. **To replace the live data:**
+   1. Stop the app: `$C stop api worker`.
+   2. Restore with `pg_restore --clean --if-exists -d reporter` instead of into `restore_test`.
+   3. Start the app again: `$C start api worker`.
+
+The backup → restore round trip was tested on 2026-12-01: the restored copy had the same row counts in all four tables and the same migration version as the original.
