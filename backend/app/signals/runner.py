@@ -9,6 +9,7 @@ other signals are unaffected.
 import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 
 from app.signals.base import Signal, SignalResult, SignalStatus, SignalUnavailable, Store
 
@@ -40,6 +41,24 @@ async def _run_one(signal: Signal, store: Store) -> SignalResult:
     return result(SignalStatus.OK, finding.explanation, value=finding.value, source=finding.source)
 
 
-async def run_signals(signals: list[Signal], store: Store) -> list[SignalResult]:
-    """All signals concurrently; results come back in the same order as `signals`."""
-    return list(await asyncio.gather(*(_run_one(s, store) for s in signals)))
+OnResult = Callable[[int, SignalResult], Awaitable[None]]
+
+
+async def run_signals(signals: list[Signal], store: Store, on_result: OnResult | None = None) -> list[SignalResult]:
+    """All signals concurrently; results come back in the same order as `signals`.
+
+    `on_result(position, result)` is awaited as each signal finishes, so a caller can
+    save it straight away (the page then shows results as they arrive). If saving
+    fails, the TaskGroup cancels the other signals and the error propagates: the job
+    is retried rather than finishing with results that were never stored.
+    """
+
+    async def run_and_report(position: int, signal: Signal) -> SignalResult:
+        result = await _run_one(signal, store)
+        if on_result is not None:
+            await on_result(position, result)
+        return result
+
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(run_and_report(i, s)) for i, s in enumerate(signals)]
+    return [task.result() for task in tasks]

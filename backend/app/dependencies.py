@@ -6,6 +6,7 @@ real LLM or real DNS.
 """
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import lru_cache
 
 from app.extraction.base import Extractor
@@ -30,9 +31,11 @@ def get_domain_resolver() -> DomainResolver:
     return DnsResolver()
 
 
-async def get_signals() -> AsyncIterator[list[Signal]]:
-    """The five trust signals for one scan. A fresh page fetcher per request keeps
-    each scan's robots.txt cache and page loads separate; it's closed afterwards."""
+@asynccontextmanager
+async def open_signals() -> AsyncIterator[list[Signal]]:
+    """The five trust signals for one check. A fresh page fetcher per check keeps each
+    check's robots.txt cache and page loads separate; it's closed afterwards.
+    Used by the worker for every job, and by get_signals below."""
     fetcher = SafeFetcher()
     pages = StorePageLoader(fetcher)
     try:
@@ -45,6 +48,11 @@ async def get_signals() -> AsyncIterator[list[Signal]]:
         ]
     finally:
         await fetcher.aclose()
+
+
+async def get_signals() -> AsyncIterator[list[Signal]]:
+    async with open_signals() as signals:
+        yield signals
 
 
 @lru_cache

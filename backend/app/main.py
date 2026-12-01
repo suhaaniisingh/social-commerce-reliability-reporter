@@ -12,23 +12,17 @@ Production-like (one process, one port):
 import logging
 from pathlib import Path
 
-from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
+from app import runtime
 from app.routes import scan, warmup
 
-# INFO and above reach the container logs (Python's default shows only warnings).
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per outbound request is too noisy
+runtime.configure()  # logging, and backend/.env (API keys)
 logger = logging.getLogger(__name__)
 
 # backend/app/main.py -> repo root -> web/dist
 DEFAULT_WEB_DIST = Path(__file__).resolve().parents[2] / "web" / "dist"
-
-# Secrets (ANTHROPIC_API_KEY) live in backend/.env, which git ignores. Real
-# environment variables win over the file, so a host's settings take priority.
-load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 
 def create_app(web_dist: Path | None = DEFAULT_WEB_DIST) -> FastAPI:

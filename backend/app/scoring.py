@@ -16,6 +16,10 @@ from app.signals.base import SignalResult, SignalStatus
 from app.signals.domain_age import describe_age
 from app.signals.safe_browsing import THREAT_WORDS
 
+# Bump whenever weights or rules change: every stored score snapshot records it, so a
+# store's history never mixes scores from different rules without saying so.
+SCORER_VERSION = "2026-11-24"
+
 START = 50
 SAFE_BROWSING_CAP = 10
 EXPECTED_SIGNALS = ("domain_age", "safe_browsing", "store_pages", "shopify", "popularity")
