@@ -1,4 +1,5 @@
-# One image that serves both the API and the built web page.
+# One image for the API (which also serves the built web page), the worker and migrations;
+# docker-compose picks which one a container runs.
 # Built by CI (.github/workflows/ci.yml) and run on the server with docker compose (docs/DEPLOY.md).
 
 # --- Stage 1: build the web page (Node is only needed here, not at runtime) ---
@@ -21,6 +22,9 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/app ./app
 COPY backend/scripts ./scripts
+# Database migrations, run by the `migrate` service before the api and worker start.
+COPY backend/alembic.ini ./
+COPY backend/migrations ./migrations
 # Popularity data: download the Tranco list at build time (refreshed on every deploy).
 RUN .venv/bin/python -m scripts.fetch_tranco
 

@@ -13,14 +13,17 @@ another worker run picks them up (app/jobs/queue.py).
 """
 
 import asyncio
+import importlib
 import logging
 import os
 import signal
+import time
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.jobs import queue
 from app.jobs.processor import Tools, process
+from app.signals.popularity import default_tranco
 
 logger = logging.getLogger(__name__)
 
@@ -73,11 +76,13 @@ def _real_tools() -> Tools:
     return Tools(extractor=get_extractor(), resolver=get_domain_resolver(), open_signals=open_signals)
 
 
-async def _warm_up() -> None:
-    """Load the slow parts once at start, not during the first job."""
-    from app.routes.warmup import warm_up
-
-    await asyncio.to_thread(warm_up)
+def _warm_up() -> None:
+    """Load the slow parts once at start (the Anthropic SDK takes seconds to import,
+    the popularity list is 100,000 rows), so the first job doesn't pay for them."""
+    started = time.perf_counter()
+    importlib.import_module("anthropic")
+    default_tranco()
+    logger.info("warm-up finished in %.1fs", time.perf_counter() - started)
 
 
 async def main() -> None:
@@ -90,7 +95,7 @@ async def main() -> None:
 
     concurrency = int(os.environ.get("WORKER_CONCURRENCY", "2"))
     logger.info("worker starting (concurrency %s)", concurrency)
-    await _warm_up()
+    await asyncio.to_thread(_warm_up)
     engine = get_engine()
     try:
         await run_worker(engine, _real_tools(), stop, concurrency)

@@ -155,3 +155,10 @@ async def test_an_unknown_check_is_404(api: httpx.AsyncClient) -> None:
     response = await api.get(f"/api/checks/{uuid.uuid4()}")
 
     assert response.status_code == 404
+
+
+@pytestmark_db
+async def test_health_is_ok_when_the_database_answers(api: httpx.AsyncClient) -> None:
+    response = await api.get("/api/health")
+
+    assert (response.status_code, response.json()) == (200, {"status": "ok", "database": "ok"})

@@ -74,7 +74,19 @@ gcloud compute ssh reporter-vm --zone us-central1-a
 
 - **https://reliability-reporter.duckdns.org**: the DuckDNS name points at the static IP (set once by hand in DuckDNS; it never needs updating, because the IP is static).
 - **Caddy** (`deploy/Caddyfile`) is the only container with open ports (80/443). It gets and renews the Let's Encrypt certificate itself, redirects HTTP to HTTPS, and forwards requests to the `api` container. Certificates are kept in the `caddy_data` volume.
-- **`compose.prod.yaml`** is layered on top of `compose.yaml`: the `api` runs the CI-built image instead of building, publishes no port, trusts one proxy hop (Caddy), and every service restarts after a crash or reboot.
+- **`compose.yaml`** runs five containers on the server:
+  - `postgres`;
+  - `migrate`, which brings the schema up to date with Alembic and exits;
+  - `api`, which starts only after `migrate` succeeds;
+  - `worker`, which also waits for `migrate`;
+  - `caddy` (added by `compose.prod.yaml`), which starts once the `api` is healthy.
+
+  `api`, `worker` and `migrate` are the same image with different commands.
+- **`compose.prod.yaml`** is layered on top of `compose.yaml`:
+  - those three services run the CI-built image instead of building;
+  - the `api` publishes no port and trusts one proxy hop (Caddy);
+  - long-running services restart after a crash or reboot.
+- **Only the `worker` receives the API keys** (`backend/.env`): it's the only one that calls Claude or Safe Browsing.
 
 ## What's on the server (`/opt/reporter`, owned by `deploy`)
 
@@ -82,14 +94,14 @@ gcloud compute ssh reporter-vm --zone us-central1-a
 |---|---|---|
 | `compose.yaml`, `compose.prod.yaml`, `deploy/Caddyfile` | how to run everything | copied by CI on every deploy |
 | `.env` | `POSTGRES_PASSWORD` for production: random, generated on the server, different from the local one | created once by hand |
-| `backend/.env` | the API keys (`ANTHROPIC_API_KEY`, `GOOGLE_SAFE_BROWSING_API_KEY`) | copied once by hand; mode 600 |
+| `backend/.env` | the API keys (`ANTHROPIC_API_KEY`, `GOOGLE_SAFE_BROWSING_API_KEY`), given only to the worker | copied once by hand; mode 600 |
 
 ## How a deploy happens (`.github/workflows/ci.yml`)
 
 1. A push to `main` runs the checks (lint, tests, web build).
 2. Only if all pass, the **image** job builds the Docker image and publishes it to GitHub Container Registry as `ghcr.io/suhaaniisingh/social-commerce-reliability-reporter`, tagged with the commit ID and `latest`.
-3. The **deploy** job SSHes into the server as `deploy`, copies the compose files and Caddy config, pulls the image for that commit, and restarts with `docker compose up -d --wait`. Only one deploy runs at a time.
-4. A **smoke test** checks that the live site answers over HTTPS; if it doesn't, the run fails and shows red.
+3. The **deploy** job SSHes into the server as `deploy`, copies the compose files and Caddy config, pulls the image for that commit, and restarts with `docker compose up -d --wait`: database migrations run first (`migrate`), and `--wait` only returns once the api reports healthy. Only one deploy runs at a time.
+4. A **smoke test** checks that the live site answers over HTTPS and that `/api/health` reports the database reachable; if not, the run fails and shows red.
 
 **GitHub secrets used** (repo → Settings → Secrets and variables → Actions):
 - `DEPLOY_SSH_KEY`: the private key for the `deploy` user. It exists only in GitHub; its public half is in `/home/deploy/.ssh/authorized_keys`. Anyone with it can run Docker on the server (effectively root), so if it might have leaked: remove that line from `authorized_keys` and make a new key.
@@ -111,6 +123,7 @@ IMAGE_TAG=<older commit ID> docker compose -f compose.yaml -f compose.prod.yaml 
 ```bash
 cd /opt/reporter
 docker compose -f compose.yaml -f compose.prod.yaml ps          # what's running
-docker compose -f compose.yaml -f compose.prod.yaml logs -f api # the app's logs
+docker compose -f compose.yaml -f compose.prod.yaml logs -f api worker   # the app's logs
+docker compose -f compose.yaml -f compose.prod.yaml exec postgres psql -U reporter -d reporter   # a database shell
 docker stats --no-stream                                        # memory per container
 ```

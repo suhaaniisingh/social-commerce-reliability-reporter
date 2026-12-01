@@ -64,8 +64,9 @@ def test_loading_the_app_does_not_load_the_anthropic_sdk() -> None:
     assert result.stdout.strip() == "False"
 
 
-def test_warmup_endpoint(tmp_path: Path) -> None:
-    client = TestClient(offline_app(web_dist=tmp_path / "missing"))
+def test_health_says_when_the_database_is_unreachable(tmp_path: Path) -> None:
+    client = TestClient(offline_app(web_dist=tmp_path))  # its database points nowhere
 
-    assert client.get("/api/warmup").json() == {"ready": True}
-    assert client.get("/api/warmup").json() == {"ready": True}  # repeat calls are cheap no-ops
+    response = client.get("/api/health")
+
+    assert (response.status_code, response.json()) == (503, {"status": "unavailable", "database": "unreachable"})

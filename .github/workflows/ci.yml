@@ -135,10 +135,10 @@ jobs:
             docker compose -f compose.yaml -f compose.prod.yaml up -d --remove-orphans --wait
             docker image prune -f
           "
-      - name: Smoke test (the live site answers over HTTPS)
+      - name: Smoke test (the live site answers over HTTPS and reaches its database)
         run: |
           for _ in $(seq 1 12); do
-            if curl -fsS -o /dev/null "$SITE/" && curl -fsS -o /dev/null "$SITE/api/warmup"; then
+            if curl -fsS -o /dev/null "$SITE/" && curl -fsS "$SITE/api/health" | grep -q '"database":"ok"'; then
               echo "Live: $SITE"; exit 0
             fi
             sleep 5

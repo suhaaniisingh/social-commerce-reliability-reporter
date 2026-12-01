@@ -2,16 +2,27 @@
 #   docker compose -f compose.yaml -f compose.prod.yaml up -d
 # Everything not mentioned here (Postgres, health checks, memory limits) comes from compose.yaml,
 # so local and production stay the same where it matters.
+#
+# The api, worker and migrate services run the image CI built and tested, instead of
+# building on the 1 GB server. IMAGE_TAG is the commit ID being deployed; rolling back
+# = deploying an older one.
 services:
+  migrate:
+    image: ghcr.io/suhaaniisingh/social-commerce-reliability-reporter:${IMAGE_TAG:-latest}
+    build: !reset null
+
   api:
-    # Run the image CI built and tested, instead of building on the 1 GB server.
-    # IMAGE_TAG is the commit ID being deployed; rolling back = deploying an older one.
     image: ghcr.io/suhaaniisingh/social-commerce-reliability-reporter:${IMAGE_TAG:-latest}
     build: !reset null
     ports: !reset [] # not reachable from outside; only Caddy talks to it
     environment:
       TRUSTED_PROXY_HOPS: "1" # Caddy sits in front and sets X-Forwarded-For
     restart: unless-stopped # come back after a crash or a server reboot
+
+  worker:
+    image: ghcr.io/suhaaniisingh/social-commerce-reliability-reporter:${IMAGE_TAG:-latest}
+    build: !reset null
+    restart: unless-stopped
 
   postgres:
     restart: unless-stopped
@@ -27,7 +38,8 @@ services:
       - caddy_data:/data # the HTTPS certificates: must survive restarts (Let's Encrypt limits re-issuing)
       - caddy_config:/config
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     restart: unless-stopped
     deploy:
       resources:

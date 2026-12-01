@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from app import runtime
-from app.routes import checks, warmup
+from app.routes import checks, health
 
 runtime.configure()  # logging, and backend/.env (API keys)
 logger = logging.getLogger(__name__)
@@ -40,7 +40,7 @@ def create_app(web_dist: Path | None = DEFAULT_WEB_DIST) -> FastAPI:
     # API routes are registered first, so /api/... always reaches the API,
     # never the static files mounted below.
     app.include_router(checks.router)
-    app.include_router(warmup.router)
+    app.include_router(health.router)
 
     if web_dist is not None and (web_dist / "index.html").is_file():
         # html=True serves index.html for "/" (like a normal web server).
