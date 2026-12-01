@@ -1,8 +1,8 @@
 """Shared test setup.
 
-Every test gets a FakeExtractor and a FakeResolver in place of the real ones, so no
-test can reach a live LLM or real DNS by accident. Tests that need specific answers
-change the fakes' settings.
+No test reaches a live LLM, real DNS or a real website: the extractor, DNS resolver
+and trust signals are fakes everywhere (tests that need specific answers change the
+fakes' settings). Database tests use a real Postgres; see the end of this file.
 """
 
 import asyncio
@@ -12,16 +12,17 @@ from pathlib import Path
 from urllib.parse import quote
 
 import asyncpg
+import httpx
 import pytest
+from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import NullPool, make_url, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from alembic import command
 from app.db.models import Base
 from app.db.session import make_engine
-from app.dependencies import get_domain_resolver, get_extractor, get_rate_limiter, get_signals
+from app.dependencies import get_db_engine, get_rate_limiter
 from app.extraction.fake import FakeExtractor, FakeResolver
 from app.main import app
 from app.ratelimit import RateLimiter
@@ -55,11 +56,16 @@ def rate_limiter() -> RateLimiter:
     return RateLimiter()
 
 
+def unreachable_engine() -> AsyncEngine:
+    """An engine pointing nowhere: for API tests that must never reach a database
+    (input validation). If one ever tries, it fails loudly with "connection refused"."""
+    return make_engine("postgresql+asyncpg://nobody:nothing@127.0.0.1:1/nothing", poolclass=NullPool)
+
+
 @pytest.fixture
-def client(fake_extractor: FakeExtractor, fake_resolver: FakeResolver, fake_signals: list, rate_limiter: RateLimiter) -> Iterator[TestClient]:
-    app.dependency_overrides[get_extractor] = lambda: fake_extractor
-    app.dependency_overrides[get_domain_resolver] = lambda: fake_resolver
-    app.dependency_overrides[get_signals] = lambda: fake_signals
+def client(rate_limiter: RateLimiter) -> Iterator[TestClient]:
+    """The API without a database: enough for anything rejected before queueing."""
+    app.dependency_overrides[get_db_engine] = unreachable_engine
     app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -140,3 +146,13 @@ async def db(database_url: str) -> AsyncIterator[AsyncEngine]:
         await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
     yield engine
     await engine.dispose()
+
+
+@pytest.fixture
+async def api(db: AsyncEngine, rate_limiter: RateLimiter) -> AsyncIterator[httpx.AsyncClient]:
+    """The API wired to the test database, called in-process (no server, no network)."""
+    app.dependency_overrides[get_db_engine] = lambda: db
+    app.dependency_overrides[get_rate_limiter] = lambda: rate_limiter
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client
+    app.dependency_overrides.clear()

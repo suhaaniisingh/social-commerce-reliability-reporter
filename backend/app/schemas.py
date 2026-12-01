@@ -5,6 +5,8 @@ input with a 422 before our code runs) and they describe outgoing JSON (which
 also appears in the auto-generated docs at /docs).
 """
 
+import uuid
+from datetime import datetime
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
@@ -12,7 +14,7 @@ from pydantic import BaseModel, Field, HttpUrl, field_validator, model_validator
 from app.extraction.store_url import normalize_store_url
 from app.signals.base import SignalResult
 
-# Bounds how much text (and therefore how many LLM tokens) one scan can send.
+# Bounds how much text (and therefore how many LLM tokens) one check can send.
 MAX_CAPTION_CHARS = 5000
 MAX_STORE_URL_CHARS = 2048
 
@@ -41,7 +43,7 @@ class Confidence(StrEnum):
     LOW = "low"
 
 
-class ScanRequest(BaseModel):
+class CheckRequest(BaseModel):
     """What the client sends. At least one of `caption` or `store_url` is required.
 
     `video_url` alone isn't enough: the platforms' public endpoints don't return
@@ -69,7 +71,7 @@ class ScanRequest(BaseModel):
         return None if value is None else normalize_store_url(value)
 
     @model_validator(mode="after")
-    def require_caption_or_store_url(self) -> ScanRequest:
+    def require_caption_or_store_url(self) -> CheckRequest:
         if self.caption is None and self.store_url is None:
             raise ValueError("Provide the video's caption, the store link, or both.")
         return self
@@ -114,13 +116,34 @@ class TrustScore(BaseModel):
 
 
 class TrustReport(TrustScore):
-    """The score plus each signal's raw result. Fields were added to this object
-    over time without changing existing ones ("expand, then contract")."""
+    """The score plus each signal's raw result: what the pipeline produces for one check."""
 
     signals: list[SignalResult]
 
 
-class ScanResponse(BaseModel):
-    video: VideoInfo | None  # None when no video_url was sent
-    extraction: Extraction
-    trust: TrustReport | None = None  # None when no store was identified, so there's nothing to check
+class CheckStatus(StrEnum):
+    QUEUED = "queued"  # waiting for a worker
+    RUNNING = "running"  # being checked; `signals` fills in as each one finishes
+    DONE = "done"  # finished: `extraction` is set, and `trust` too if a store was found
+    FAILED = "failed"  # gave up; `error` says why
+
+
+class CheckCreated(BaseModel):
+    """The answer to POST /api/checks: the check exists and is waiting to run."""
+
+    id: uuid.UUID
+    status: CheckStatus
+
+
+class CheckResponse(BaseModel):
+    """The answer to GET /api/checks/{id}. Poll it until `status` is done or failed."""
+
+    id: uuid.UUID
+    status: CheckStatus
+    created_at: datetime
+    finished_at: datetime | None
+    video: VideoInfo | None  # None when no video link was sent
+    extraction: Extraction | None  # None until the store has been worked out
+    signals: list[SignalResult]  # the trust checks finished so far (all of them once done)
+    trust: TrustScore | None  # the score, once done; None if no store was identified
+    error: str | None  # why it failed, in words that are safe to show

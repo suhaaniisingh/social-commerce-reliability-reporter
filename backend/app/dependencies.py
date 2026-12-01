@@ -9,6 +9,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import lru_cache
 
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from app.db.session import get_engine
 from app.extraction.base import Extractor
 from app.extraction.claude import ClaudeExtractor
 from app.extraction.domain_check import DnsResolver, DomainResolver
@@ -59,3 +62,8 @@ async def get_signals() -> AsyncIterator[list[Signal]]:
 def get_rate_limiter() -> RateLimiter:
     # One limiter for the whole process, so counts are shared by all requests.
     return RateLimiter()
+
+
+def get_db_engine() -> AsyncEngine:
+    # One engine (and connection pool) for the whole process, created on first use.
+    return get_engine()

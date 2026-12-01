@@ -17,13 +17,14 @@ not by these classes; tests check that the two agree.
 
 import uuid
 from datetime import datetime
-from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, MetaData, Text, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TIMESTAMP
+
+from app.schemas import CheckStatus  # one definition shared by the API and the database
 
 # Predictable constraint names, so migrations can refer to them.
 NAMING = {
@@ -39,13 +40,6 @@ Timestamp = TIMESTAMP(timezone=True)  # always stored in UTC with the zone attac
 
 class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING)
-
-
-class CheckStatus(StrEnum):
-    QUEUED = "queued"  # waiting for a worker
-    RUNNING = "running"  # a worker holds it (until lease_expires_at)
-    DONE = "done"  # finished; extraction and (if a store was found) a score are stored
-    FAILED = "failed"  # gave up; `error` says why in user-safe words
 
 
 class StoreRow(Base):

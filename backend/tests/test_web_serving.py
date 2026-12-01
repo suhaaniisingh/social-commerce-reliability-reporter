@@ -8,14 +8,15 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.dependencies import get_rate_limiter, get_signals
+from app.dependencies import get_db_engine, get_rate_limiter
 from app.main import create_app
 from app.ratelimit import RateLimiter
+from tests.conftest import unreachable_engine
 
 
-def offline_app(**kwargs):  # never run real trust signals (network) in tests
+def offline_app(**kwargs):  # no database, no network
     app = create_app(**kwargs)
-    app.dependency_overrides[get_signals] = lambda: []
+    app.dependency_overrides[get_db_engine] = unreachable_engine
     limiter = RateLimiter()
     app.dependency_overrides[get_rate_limiter] = lambda: limiter
     return app
@@ -39,16 +40,16 @@ def test_api_still_works_when_page_is_mounted(tmp_path: Path) -> None:
     # Guards against route-ordering bugs where the "/" mount swallows /api requests.
     client = TestClient(offline_app(web_dist=make_fake_build(tmp_path)))
 
-    response = client.post("/api/scan", json={"store_url": "example-store.com"})
+    response = client.post("/api/checks", json={})  # invalid on purpose: answered by the API, no database needed
 
-    assert response.status_code == 200
-    assert response.json()["extraction"]["store_url_source"] == "user_provided"
+    assert response.status_code == 422  # the API's validation error, not the page's 404/405
+    assert response.json()["detail"][0]["msg"].endswith("Provide the video's caption, the store link, or both.")
 
 
 def test_api_works_without_a_web_build(tmp_path: Path) -> None:
     client = TestClient(offline_app(web_dist=tmp_path / "missing"))
 
-    assert client.post("/api/scan", json={"store_url": "example-store.com"}).status_code == 200
+    assert client.post("/api/checks", json={}).status_code == 422
     assert client.get("/").status_code == 404
 
 

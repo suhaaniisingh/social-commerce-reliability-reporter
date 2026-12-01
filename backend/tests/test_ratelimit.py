@@ -2,9 +2,11 @@
 
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from app.dependencies import get_rate_limiter
 from app.ratelimit import Limits, RateLimiter, client_ip
 
 
@@ -122,22 +124,33 @@ def test_client_ip(header: str | None, peer: str, hops: int, expected: str) -> N
     assert client_ip(header, peer, hops) == expected
 
 
-def test_the_api_returns_429_with_retry_after(client: TestClient) -> None:
+@pytest.mark.anyio
+async def test_the_api_returns_429_with_retry_after(api: httpx.AsyncClient) -> None:
     for _ in range(30):
-        assert client.post("/api/scan", json={"store_url": "glowlab.co"}).status_code == 200
+        assert (await api.post("/api/checks", json={"store_url": "glowlab.co"})).status_code == 202
 
-    response = client.post("/api/scan", json={"store_url": "glowlab.co"})
+    response = await api.post("/api/checks", json={"store_url": "glowlab.co"})
 
     assert response.status_code == 429
     assert response.headers["retry-after"] == "2"  # 30 tokens per 60 s: one every 2 s
     assert "Too many scans" in response.json()["detail"]
 
 
-def test_spoofing_x_forwarded_for_doesnt_bypass_the_limit(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.anyio
+async def test_spoofing_x_forwarded_for_doesnt_bypass_the_limit(api: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
     for i in range(30):
-        client.post("/api/scan", json={"store_url": "glowlab.co"}, headers={"X-Forwarded-For": f"9.9.9.{i}, 203.0.113.7"})
+        await api.post("/api/checks", json={"store_url": "glowlab.co"}, headers={"X-Forwarded-For": f"9.9.9.{i}, 203.0.113.7"})
 
-    response = client.post("/api/scan", json={"store_url": "glowlab.co"}, headers={"X-Forwarded-For": "9.9.9.99, 203.0.113.7"})
+    response = await api.post("/api/checks", json={"store_url": "glowlab.co"}, headers={"X-Forwarded-For": "9.9.9.99, 203.0.113.7"})
 
     assert response.status_code == 429  # still one visitor: 203.0.113.7
+
+
+def test_a_rate_limited_request_queues_nothing(client: TestClient) -> None:
+    """Limits are checked before the database is touched. `client` has no database,
+    so if a refused request tried to queue a check, this would fail with an error."""
+    exhausted = RateLimiter(limits={"caption": Limits(per_minute=1, per_day=0), "store": Limits(per_minute=1, per_day=0)})
+    client.app.dependency_overrides[get_rate_limiter] = lambda: exhausted
+
+    assert client.post("/api/checks", json={"store_url": "glowlab.co"}).status_code == 429
