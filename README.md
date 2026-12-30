@@ -2,7 +2,7 @@
 
 Tells a shopper whether the store behind a TikTok/Instagram product promo looks trustworthy, and **why**. Paste the video's caption (or the store link). The system works out the product, brand and store, then (from Phase 2) collects public trust signals about that store and returns an explainable score.
 
-> **Status: Phase 3 (DevOps foundation): live at https://reliability-reporter.duckdns.org**, deployed automatically from `main` by CI/CD. Caption or store link → store → five public trust checks → a score out of 100 with the reasons behind every point. See [`PLAN.md`](PLAN.md) for the plan and status.
+> **Status: Phase 4 (background-job checks): live at https://reliability-reporter.duckdns.org**, deployed automatically from `main` by CI/CD. Caption or store link → store → five public trust checks → a score out of 100 with the reasons behind every point. See [`PLAN.md`](PLAN.md) for the plan and status.
 
 ## How it fits together
 
